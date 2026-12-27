@@ -119,12 +119,13 @@ git remote get-url "$REMOTE" >/dev/null 2>&1 || die "There is no git remote call
 REPO="$(git remote get-url "$REMOTE" | sed -E 's#^(git@github\.com:|https://github\.com/)##; s#\.git$##')"
 
 STAGING="$APP_DIR/.update-staging"
-BUILD_DIRS=(dist .next node_modules)
+# committag.json is optional (older installs don't have one)
+BUILD_DIRS=(dist .next node_modules committag.json)
 
 # Keep our working folders out of `git status`
 exclude="$(git rev-parse --git-path info/exclude)"
 mkdir -p "$(dirname "$exclude")"
-for pattern in '/.update-staging/' '/*.previous/'; do
+for pattern in '/.update-staging/' '/*.previous/' '/committag.json' '/committag.json.previous'; do
   grep -qxF "$pattern" "$exclude" 2>/dev/null || echo "$pattern" >>"$exclude"
 done
 
@@ -225,6 +226,36 @@ fix_owner() {
   fi
 }
 
+# sqlite3's prebuilt binary can need a newer glibc than this machine has (e.g.
+# GLIBC_2.38 on Debian 12). If it doesn't load, compile it here instead.
+# Only looks at <dir>/node_modules, never at a copy further up the tree.
+ensure_sqlite3() {
+  local dir="$1" pkg
+  pkg="$(readlink -f "$dir/node_modules/sqlite3")"
+  if [ ! -d "$pkg" ]; then
+    log "sqlite3 is not installed in $dir"
+    return 1
+  fi
+  if node -e 'require(process.argv[1])' "$pkg" >/dev/null 2>&1; then
+    return 0
+  fi
+  log "sqlite3 doesn't load here; compiling it for this machine"
+  (cd "$pkg" && npx --yes node-gyp@12 rebuild) >>"$LOG_FILE" 2>&1 || {
+    log "Compiling sqlite3 failed (details in $LOG_FILE)"
+    return 1
+  }
+  node -e 'require(process.argv[1])' "$pkg" >>"$LOG_FILE" 2>&1 || {
+    log "sqlite3 still doesn't load after compiling it (details in $LOG_FILE)"
+    return 1
+  }
+}
+
+# Tells the app (and the browser) which version this build is. Without it the
+# "Seerr updated - Reload" dialog keeps coming back.
+write_commit_tag() {
+  printf '{"commitTag":"%s"}\n' "$2" >"$1/committag.json"
+}
+
 # Downloads CI's build into $STAGING and checks it can run on this machine
 prepare_download() {
   local url="https://github.com/$REPO/releases/download/build-$TARGET/seerr-build.tar.gz"
@@ -235,6 +266,12 @@ prepare_download() {
   tar -xzf "$STAGING/build.tar.gz" -C "$STAGING" || return 1
   rm -f "$STAGING/build.tar.gz"
 
+  ensure_sqlite3 "$STAGING" || {
+    log "The download can't run on this machine (details in $LOG_FILE)"
+    return 1
+  }
+  write_commit_tag "$STAGING" "$TARGET"
+
   (
     cd "$STAGING" && node -e '
       const info = require("./build-info.json");
@@ -243,9 +280,20 @@ prepare_download() {
       if (info.node.split(".")[0] !== process.versions.node.split(".")[0])
         fail(`it was built for Node ${info.node}, this server has ${process.versions.node}`);
       if (info.arch !== process.arch) fail(`it was built for ${info.arch}, this server is ${process.arch}`);
-      // The parts compiled for a specific system must load here
-      for (const name of ["sqlite3", "bcrypt", "sharp"]) {
-        try { require(name); } catch (e) { fail(`${name} does not load here: ${e.message}`); }
+      // The parts compiled for a specific system must load here. They must
+      // come from this download: the staging folder sits inside the installed
+      // version, so a plain require would quietly find that one instead.
+      const fs = require("fs");
+      const path = require("path");
+      const root = fs.realpathSync(process.cwd());
+      for (const name of ["sqlite3", "bcrypt"]) {
+        let file;
+        try {
+          file = fs.realpathSync(require.resolve(name, { paths: [root] }));
+        } catch (e) { fail(`${name} is missing from the download: ${e.message}`); }
+        if (!file.startsWith(root + path.sep))
+          fail(`${name} is missing from the download (found ${file} instead)`);
+        try { require(file); } catch (e) { fail(`${name} does not load here: ${e.message}`); }
       }
     ' "$TARGET"
   ) 2>>"$LOG_FILE" || {
@@ -256,11 +304,16 @@ prepare_download() {
 }
 
 build_here() {
-  local pnpm=(pnpm)
+  local pnpm=(pnpm) commit
+  commit="$(git rev-parse HEAD)"
   command -v pnpm >/dev/null 2>&1 ||
     pnpm=(npx --yes "$(node -p 'require("./package.json").packageManager')")
-  "${pnpm[@]}" install --frozen-lockfile &&
-    "${pnpm[@]}" build || return 1
+  # There's no terminal here, so pnpm must not stop to ask before it replaces
+  # node_modules. CI=true is set for the install only; the build runs as before.
+  CI=true "${pnpm[@]}" install --frozen-lockfile &&
+    ensure_sqlite3 "$APP_DIR" &&
+    COMMIT_TAG="$commit" "${pnpm[@]}" build &&
+    write_commit_tag "$APP_DIR" "$commit" || return 1
   fix_owner "$APP_DIR"
 }
 
@@ -303,11 +356,18 @@ rollback() {
       if [ -e "$dir.previous" ]; then
         rm -rf "$dir"
         mv "$dir.previous" "$dir"
+      elif [ "$dir" = committag.json ]; then
+        # The old version had none, so the new one's must not stay
+        rm -f "$dir"
       fi
     done
   else
     log "Rebuilding the old version"
-    build_here >>"$LOG_FILE" 2>&1 || die "Rollback build failed. Restore by hand from $BACKUP_DIR"
+    if ! build_here >>"$LOG_FILE" 2>&1; then
+      # Don't leave Seerr down if there's any chance it still starts
+      systemctl start "$SERVICE" || true
+      die "Rollback build failed. Restore by hand from $BACKUP_DIR"
+    fi
   fi
 
   systemctl start "$SERVICE"
@@ -331,11 +391,16 @@ if [ "$TARGET" != "$CURRENT" ] && ! git merge --quiet --ff-only "$TARGET"; then
   exit 1
 fi
 
+# Keep the old build next to the new one so a rollback is instant
+for dir in "${BUILD_DIRS[@]}"; do
+  if [ -e "$dir" ]; then mv "$dir" "$dir.previous"; fi
+done
+
 if [ "$METHOD" = download ]; then
-  # Keep the old build next to the new one so a rollback is instant
   for dir in "${BUILD_DIRS[@]}"; do
-    [ -e "$dir" ] && mv "$dir" "$dir.previous"
-    mv "$STAGING/$dir" "$dir"
+    if [ -e "$STAGING/$dir" ] || [ "$dir" != committag.json ]; then
+      mv "$STAGING/$dir" "$dir"
+    fi
   done
   rm -rf "$STAGING"
 else
